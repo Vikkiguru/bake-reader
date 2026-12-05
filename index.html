@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f4e9c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="A reader for your own cookbook PDF: recipe index, clickable page references, search. Your book never leaves your device.">
+<title>Bake Reader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- Welcome: shown until a book has been opened on this device -->
+<section id="welcome" class="welcome" hidden>
+  <div class="welcome-card">
+    <img src="icon.svg" alt="" width="64" height="64">
+    <h1>Bake Reader</h1>
+    <p>Open your cookbook PDF to get a recipe list, search, and page references you can tap (like “p. 118”), which open beside the recipe so you never lose your place.</p>
+    <label class="btn primary big">
+      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+      Open book PDF
+    </label>
+    <p class="fine">The book is stored only in this browser, on this device. It is never uploaded. You only need to pick it once per device.</p>
+    <p id="welcome-status" class="status" role="status"></p>
+  </div>
+</section>
+
+<!-- Reader -->
+<div id="app" class="app" hidden>
+  <header class="bar">
+    <button id="nav-toggle" class="icon-btn" aria-label="Menu" title="Recipes, contents and search">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <div class="title" id="book-title">Bake Reader</div>
+    <form id="goto" class="goto" autocomplete="off">
+      <label for="goto-input" class="sr">Go to page</label>
+      <input id="goto-input" inputmode="numeric" placeholder="Page" aria-label="Go to book page">
+    </form>
+    <span id="page-indicator" class="page-ind" aria-live="polite"></span>
+    <div class="zoom">
+      <button id="zoom-out" class="icon-btn" aria-label="Zoom out">−</button>
+      <button id="zoom-in" class="icon-btn" aria-label="Zoom in">+</button>
+    </div>
+    <button id="back-btn" class="icon-btn" aria-label="Back to where you were" title="Back" disabled>
+      <svg viewBox="0 0 24 24" width="22" height="22"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </header>
+
+  <aside id="nav" class="nav" aria-label="Book navigation">
+    <div class="tabs" role="tablist">
+      <button role="tab" data-tab="recipes" aria-selected="true">Recipes</button>
+      <button role="tab" data-tab="contents" aria-selected="false">Contents</button>
+      <button role="tab" data-tab="search" aria-selected="false">Search</button>
+    </div>
+    <div class="tab-body" data-body="recipes">
+      <input id="recipe-filter" type="search" placeholder="Find a recipe…" aria-label="Find a recipe">
+      <ul id="recipe-list" class="list"></ul>
+    </div>
+    <div class="tab-body" data-body="contents" hidden>
+      <ul id="toc" class="list toc"></ul>
+    </div>
+    <div class="tab-body" data-body="search" hidden>
+      <input id="search-input" type="search" placeholder="Search the whole book…" aria-label="Search the whole book">
+      <p id="search-status" class="status"></p>
+      <ul id="search-results" class="list"></ul>
+    </div>
+    <div class="nav-foot">
+      <button id="replace-book" class="link-btn">Open a different PDF</button>
+    </div>
+  </aside>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <main id="viewer" class="viewer" tabindex="-1"></main>
+
+  <!-- Reference panel: the page a "p. 118" link points to, shown beside the recipe -->
+  <section id="ref" class="ref" hidden aria-label="Referenced page">
+    <div class="ref-bar">
+      <strong id="ref-title">Page</strong>
+      <span class="spacer"></span>
+      <button id="ref-open" class="btn small">Go to this page</button>
+      <button id="ref-close" class="icon-btn" aria-label="Close reference">
+        <svg viewBox="0 0 24 24" width="20" height="20"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div id="ref-pages" class="ref-pages"></div>
+  </section>
+</div>
+
+<div id="loading" class="loading" hidden><div class="spinner"></div><p id="loading-text">Opening book…</p></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
