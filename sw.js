@@ -1,5 +1,5 @@
 // Offline support: cache the app's own files. The book itself lives in IndexedDB, never here.
-const CACHE = "bake-reader-v1";
+const CACHE = "bake-reader-v2";
 const FILES = ["./", "index.html", "style.css", "app.js", "parse.js", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-512.png", "vendor/pdf.min.mjs", "vendor/pdf.worker.min.mjs"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

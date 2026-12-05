@@ -60,9 +60,10 @@ const S = {
 };
 
 /* ---------------- Boot ---------------- */
-init();
+queueMicrotask(init); // after the whole module has loaded
 
 async function init() {
+  applySizes();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   $("#file").addEventListener("change", (e) => e.target.files[0] && loadFile(e.target.files[0]));
   let stored = null;
@@ -634,6 +635,8 @@ function wireUi() {
   $("#ref-open").addEventListener("click", () => { const t = refTarget; closeRef(); if (t != null) goTo(t); });
 
   $("#replace-book").addEventListener("click", () => $("#file").click());
+  setupResizer($("#nav-resizer"), "nav");
+  setupResizer($("#ref-resizer"), "ref");
 
   window.addEventListener("hashchange", () => {
     const i = parseHash();
@@ -670,4 +673,79 @@ function setZoom(z) {
   S.zoom = z;
   local.set("zoom", z);
   relayout();
+}
+
+/* ---------------- Adjustable column widths ---------------- */
+const SIZE_VARS = { nav: "--nav-w", ref: "--ref-w", refH: "--ref-h" };
+function applySizes() {
+  const sizes = local.get("sizes") || {};
+  for (const [k, v] of Object.entries(SIZE_VARS)) {
+    if (sizes[k]) document.documentElement.style.setProperty(v, sizes[k] + "px");
+    else document.documentElement.style.removeProperty(v);
+  }
+}
+function saveSize(kind, px) {
+  const sizes = local.get("sizes") || {};
+  if (px == null) delete sizes[kind]; else sizes[kind] = Math.round(px);
+  local.set("sizes", sizes);
+  applySizes();
+}
+const isSheet = () => window.matchMedia("(max-width: 820px)").matches;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function navOffset() {
+  return $("#app").classList.contains("nav-pinned") && window.innerWidth >= 1100 ? $("#nav").getBoundingClientRect().width : 0;
+}
+function sizeFromPointer(kind, x, y) {
+  if (kind === "nav") return ["nav", clamp(x, 240, Math.min(640, window.innerWidth - 520))];
+  if (isSheet()) return ["refH", clamp(window.innerHeight - y, 160, window.innerHeight - 110)];
+  return ["ref", clamp(window.innerWidth - x, 280, window.innerWidth - navOffset() - 300)];
+}
+function finishResize() {
+  relayoutIfWidthChanged();
+}
+function setupResizer(handle, kind) {
+  let dragging = false;
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("active");
+    document.body.classList.add("resizing", kind === "ref" && isSheet() ? "row" : "col");
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const [k, v] = sizeFromPointer(kind, e.clientX, e.clientY);
+    document.documentElement.style.setProperty(SIZE_VARS[k], v + "px");
+  });
+  const end = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("active");
+    document.body.classList.remove("resizing", "row", "col");
+    const [k, v] = sizeFromPointer(kind, e.clientX, e.clientY);
+    saveSize(k, v);
+    finishResize();
+  };
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
+  handle.addEventListener("dblclick", () => {
+    saveSize(kind === "ref" && isSheet() ? "refH" : kind, null);
+    finishResize();
+  });
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 96 : 32;
+    const sheet = kind === "ref" && isSheet();
+    const keys = sheet ? { ArrowUp: step, ArrowDown: -step } : kind === "nav" ? { ArrowRight: step, ArrowLeft: -step } : { ArrowLeft: step, ArrowRight: -step };
+    if (!(e.key in keys)) return;
+    e.preventDefault();
+    const box = (kind === "nav" ? $("#nav") : $("#ref")).getBoundingClientRect();
+    const cur = sheet ? box.height : box.width;
+    const target = cur + keys[e.key];
+    const [k, v] = kind === "nav" ? sizeFromPointer("nav", target, 0)
+      : sheet ? sizeFromPointer("ref", 0, window.innerHeight - target)
+      : sizeFromPointer("ref", window.innerWidth - target, 0);
+    saveSize(k, v);
+    finishResize();
+  });
 }
