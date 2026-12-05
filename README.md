@@ -5,6 +5,7 @@ A small web app for reading **your own** cookbook PDF in the browser:
 - **Recipe list** built from the book's own recipe index — tap a recipe to jump to it (its title flashes).
 - **Tappable page references** — every “p. 118”, “pp. 120–121” or “see pages 141–142” opens that page *beside* the recipe, so you never lose your place.
 - **Full-text search**, table of contents, go-to-page, back button, zoom.
+- **Library**: keep several books on a device, switch between them, search across all of them, remove ones you no longer need.
 - Works on phone, tablet and desktop; can be added to the home screen and works offline after the first visit.
 
 ## Your book stays on your device

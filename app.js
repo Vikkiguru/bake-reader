@@ -65,77 +65,228 @@ queueMicrotask(init); // after the whole module has loaded
 async function init() {
   applySizes();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
-  $("#file").addEventListener("change", (e) => e.target.files[0] && loadFile(e.target.files[0]));
-  let stored = null;
-  try { stored = await db.get("book"); } catch {}
-  if (stored) {
-    try { await openBook(stored); return; } catch (e) { console.error(e); }
+  $("#file").addEventListener("change", (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    if (files.length) addFiles(files);
+  });
+  $("#lib-close").addEventListener("click", () => { if (S.doc) showReader(); });
+  await migrateSingleBook();
+  const books = await library();
+  const hashId = (location.hash.match(/b=([\w-]+)/) || [])[1];
+  const wanted = books.find((b) => b.id === hashId) || books.find((b) => b.id === local.get("currentBook"));
+  if (wanted) {
+    try { await openBook(wanted.id); return; } catch (e) { console.error(e); }
   }
-  showWelcome();
+  showLibrary();
 }
 
-function showWelcome(msg = "", isErr = false) {
+/* ---------------- Library (all books on this device) ---------------- */
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2)).replace(/-/g, "").slice(0, 12);
+async function library() {
+  try { return (await db.get("library")) || []; } catch { return []; }
+}
+async function saveLibrary(list) { await db.set("library", list); }
+async function updateBook(id, patch) {
+  const list = await library();
+  const b = list.find((x) => x.id === id);
+  if (b) { Object.assign(b, patch); await saveLibrary(list); }
+  return b;
+}
+
+// Earlier versions kept a single book under "book"; move it into the library.
+async function migrateSingleBook() {
+  let old = null;
+  try { old = await db.get("book"); } catch { return; }
+  if (!old) return;
+  const id = newId();
+  const name = (await db.get("bookName").catch(() => "")) || "Book.pdf";
+  const list = await library();
+  await db.set("book:" + id, old);
+  list.push({ id, fileName: name, title: name.replace(/\.pdf$/i, ""), size: old.size, added: Date.now(), opened: Date.now() });
+  await saveLibrary(list);
+  local.set("currentBook", id);
+  await db.del("book");
+  await db.del("bookName");
+}
+
+function setStatus(msg = "", isErr = false) {
+  const st = $("#lib-status");
+  st.textContent = msg;
+  st.classList.toggle("err", isErr);
+}
+
+async function addFiles(files) {
+  showLibrary();
+  try { await navigator.storage?.persist?.(); } catch {}
+  let lastAdded = null, added = 0;
+  const notes = [];
+  for (const file of files) {
+    if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) { notes.push(`“${file.name}” isn't a PDF.`); continue; }
+    loading(true, `Adding “${file.name}”…`);
+    try {
+      const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise;
+      const fp = (doc.fingerprints && doc.fingerprints[0]) || "";
+      const meta = await doc.getMetadata().catch(() => null);
+      const pages = doc.numPages;
+      await doc.destroy();
+      const list = await library();
+      const dup = fp && list.find((b) => b.fp === fp);
+      if (dup) { notes.push(`“${dup.title}” is already in your library.`); lastAdded = dup.id; continue; }
+      const id = newId();
+      const title = (meta?.info?.Title || "").trim() || file.name.replace(/\.pdf$/i, "");
+      await db.set("book:" + id, file.slice(0, file.size, "application/pdf"));
+      list.push({ id, fp, title, fileName: file.name, size: file.size, pages, added: Date.now(), opened: 0 });
+      await saveLibrary(list);
+      lastAdded = id; added++;
+    } catch (e) {
+      console.error(e);
+      const full = e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || ""));
+      notes.push(full ? `Not enough storage on this device for “${file.name}”. Remove a book and try again.` : `Couldn't open “${file.name}”: ${e.message || e}`);
+    }
+  }
+  loading(false);
+  await renderLibrary();
+  setStatus(notes.join(" "), notes.length && !added);
+  if (files.length === 1 && lastAdded && !notes.some((n) => /isn't|Couldn't|storage/.test(n))) await openBook(lastAdded);
+}
+
+async function removeBook(id) {
+  const list = await library();
+  const b = list.find((x) => x.id === id);
+  if (!b) return;
+  if (!confirm(`Remove “${b.title}” from this device?\n\nYour PDF file itself isn't touched. You can add it again any time.`)) return;
+  if (S.bookId === id) closeBook();
+  await db.del("book:" + id).catch(() => {});
+  if (b.fp) {
+    await db.del("recipes:" + b.fp).catch(() => {});
+    await db.del("text:" + b.fp).catch(() => {});
+    try { localStorage.removeItem("last:" + b.fp); } catch {}
+  }
+  await saveLibrary(list.filter((x) => x.id !== id));
+  if (local.get("currentBook") === id) local.set("currentBook", null);
+  await renderLibrary();
+  setStatus(`Removed “${b.title}”.`);
+}
+
+function closeBook() {
+  if (!S.doc) return;
+  if (!$("#ref").hidden) closeRef();
+  renderObserverFor.get($("#viewer"))?.disconnect();
+  S.pages.forEach(releasePage);
+  $("#viewer").textContent = "";
+  S.doc.destroy();
+  S.doc = null;
+  S.bookId = null;
+}
+
+function fmtSize(n) {
+  return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : n >= 1e6 ? Math.round(n / 1e6) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB";
+}
+function fmtWhen(t) {
+  if (!t) return "not opened yet";
+  const d = (Date.now() - t) / 864e5;
+  return d < 1 ? "opened today" : d < 2 ? "opened yesterday" : d < 30 ? `opened ${Math.floor(d)} days ago` : "opened " + new Date(t).toLocaleDateString();
+}
+
+async function renderLibrary() {
+  const list = (await library()).sort((a, b) => (b.opened || b.added) - (a.opened || a.added));
+  const ul = $("#book-list");
+  ul.textContent = "";
+  $("#lib-intro").hidden = list.length > 0;
+  $("#lib-heading").textContent = list.length ? "Your books" : "Bake Reader";
+  $("#add-label").textContent = list.length ? "Add another book" : "Open book PDF";
+  for (const b of list) {
+    const open = el("button", { className: "book-open" },
+      el("span", { className: "book-title", textContent: b.title }),
+      el("span", { className: "book-meta", textContent: [b.pages ? b.pages + " pages" : "", fmtSize(b.size || 0), S.bookId === b.id ? "reading now" : fmtWhen(b.opened)].filter(Boolean).join(" · ") }));
+    open.addEventListener("click", () => (S.bookId === b.id ? showReader() : openBook(b.id)));
+    const del = el("button", { className: "icon-btn book-del", title: "Remove from this device" });
+    del.setAttribute("aria-label", `Remove ${b.title} from this device`);
+    del.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    del.addEventListener("click", () => removeBook(b.id));
+    ul.append(el("li", { className: S.bookId === b.id ? "current" : "" }, el("span", { className: "book-icon", textContent: (b.title.trim()[0] || "B").toUpperCase() }), open, del));
+  }
+  $("#lib-close").hidden = !S.doc;
+  const st = $("#lib-storage");
+  st.textContent = "";
+  try {
+    const e = await navigator.storage?.estimate?.();
+    const used = list.reduce((n, b) => n + (b.size || 0), 0);
+    if (list.length) st.textContent = `${list.length} ${list.length === 1 ? "book" : "books"} · ${fmtSize(used)} on this device` + (e && e.quota ? ` · room for about ${fmtSize(Math.max(0, e.quota - (e.usage || 0)))} more` : "") + ".";
+  } catch {}
+}
+
+async function showLibrary() {
   $("#app").hidden = true;
   $("#welcome").hidden = false;
-  const s = $("#welcome-status");
-  s.textContent = msg;
-  s.classList.toggle("err", isErr);
+  setStatus("");
+  await renderLibrary();
 }
-
-async function loadFile(file) {
-  if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) {
-    showWelcome("That file isn't a PDF. Pick the book's .pdf file.", true);
-    return;
-  }
-  loading(true, "Saving the book on this device…");
-  try {
-    try { await navigator.storage?.persist?.(); } catch {}
-    const blob = file.slice(0, file.size, "application/pdf");
-    await db.set("book", blob);
-    await db.set("bookName", file.name);
-    await openBook(blob);
-  } catch (e) {
-    console.error(e);
-    loading(false);
-    showWelcome("Couldn't open that PDF: " + (e.message || e), true);
-  }
-}
-
-async function openBook(blob) {
-  loading(true, "Opening book…");
-  const data = new Uint8Array(await blob.arrayBuffer());
-  const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise;
-  S.doc = doc;
-  S.fp = (doc.fingerprints && doc.fingerprints[0]) || String(doc.numPages);
-  const labels = (await doc.getPageLabels().catch(() => null)) || [];
-  S.labels = Array.from({ length: doc.numPages }, (_, i) => labels[i] || String(i + 1));
-  S.labelToIndex = new Map();
-  S.labels.forEach((l, i) => { if (!S.labelToIndex.has(l)) S.labelToIndex.set(l, i); });
-
-  const sample = await doc.getPage(Math.min(doc.numPages, 40));
-  const v = sample.getViewport({ scale: 1 });
-  S.baseSize = { w: v.width, h: v.height };
-
-  const meta = await doc.getMetadata().catch(() => null);
-  const name = (await db.get("bookName").catch(() => "")) || "";
-  const title = (meta?.info?.Title || "").trim() || name.replace(/\.pdf$/i, "") || "Your book";
-  $("#book-title").textContent = title;
-  document.title = title + " · Bake Reader";
-
-  S.zoom = local.get("zoom") || 1;
+function showReader() {
   $("#welcome").hidden = true;
   $("#app").hidden = false;
-  buildViewer();
-  wireUi();
-  await buildRecipes();
-  buildToc();
+  relayoutIfWidthChanged();
+}
 
-  const fromHash = parseHash();
-  const last = local.get("last:" + S.fp);
-  const start = fromHash ?? (last != null ? last : firstContentPage());
-  goTo(start, { record: false, instant: true });
-  loading(false);
-  if (window.innerWidth >= 1100) $("#app").classList.add("nav-pinned"), $("#nav").classList.add("open");
+async function openBook(id, { start = null, highlightText = null } = {}) {
+  const meta = (await library()).find((b) => b.id === id);
+  if (!meta) throw new Error("Book not found");
+  loading(true, `Opening “${meta.title}”…`);
+  try {
+    const blob = await db.get("book:" + id);
+    if (!blob) throw new Error("This book's file is missing on this device. Remove it and add it again.");
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
+    closeBook();
+    Object.assign(S, { doc, bookId: id, sizes: new Map(), lines: new Map(), pageText: null, _outline: null, backStack: [], recipes: [], current: 0 });
+    indexing = null;
+    S.fp = (doc.fingerprints && doc.fingerprints[0]) || id;
+    const labels = (await doc.getPageLabels().catch(() => null)) || [];
+    S.labels = Array.from({ length: doc.numPages }, (_, i) => labels[i] || String(i + 1));
+    S.labelToIndex = new Map();
+    S.labels.forEach((l, i) => { if (!S.labelToIndex.has(l)) S.labelToIndex.set(l, i); });
+    const sample = await doc.getPage(Math.min(doc.numPages, 40));
+    const v = sample.getViewport({ scale: 1 });
+    S.baseSize = { w: v.width, h: v.height };
+
+    // Books migrated from the single-book version were named after the file; prefer the PDF's own title.
+    if (meta.fileName && meta.title === meta.fileName.replace(/\.pdf$/i, "")) {
+      const info = await doc.getMetadata().catch(() => null);
+      const t = (info?.info?.Title || "").trim();
+      if (t) meta.title = t;
+    }
+    S.title = meta.title;
+    $("#book-title").textContent = meta.title;
+    document.title = meta.title + " · Bake Reader";
+    await updateBook(id, { opened: Date.now(), fp: S.fp, pages: doc.numPages, title: meta.title });
+    local.set("currentBook", id);
+
+    // Reset per-book UI.
+    $("#back-btn").disabled = true;
+    $("#recipe-filter").value = "";
+    $("#search-input").value = "";
+    $("#search-results").textContent = "";
+    $("#search-status").textContent = "";
+    $('[data-tab="recipes"]').hidden = false;
+    selectTab("recipes");
+
+    S.zoom = local.get("zoom") || 1;
+    $("#welcome").hidden = true;
+    $("#app").hidden = false;
+    buildViewer();
+    wireUi();
+    await buildRecipes();
+    await buildToc();
+    await updateAllBooksToggle();
+
+    const fromHash = start == null ? parseHash() : null;
+    const last = local.get("last:" + S.fp);
+    const first = start ?? fromHash ?? (last != null && last < doc.numPages ? last : firstContentPage());
+    goTo(first, { record: false, instant: true, highlightText });
+    if (window.innerWidth >= 1100) $("#app").classList.add("nav-pinned"), $("#nav").classList.add("open");
+  } finally {
+    loading(false);
+  }
 }
 
 function firstContentPage() {
@@ -334,7 +485,7 @@ function updateIndicator() {
   const label = S.labels[S.current];
   $("#page-indicator").textContent = "p. " + label;
   local.set("last:" + S.fp, S.current);
-  const h = "#p=" + encodeURIComponent(label);
+  const h = "#b=" + S.bookId + "&p=" + encodeURIComponent(label);
   if (location.hash !== h) history.replaceState(null, "", h);
 }
 
@@ -357,8 +508,10 @@ function trackScroll() {
 }
 
 function parseHash() {
-  const m = location.hash.match(/p=([^&]+)/);
+  const m = location.hash.match(/(?:^#|&)p=([^&]+)/);
   if (!m) return null;
+  const b = (location.hash.match(/b=([\w-]+)/) || [])[1];
+  if (b && b !== S.bookId) return null;
   const label = decodeURIComponent(m[1]);
   return S.labelToIndex.get(label) ?? null;
 }
@@ -539,55 +692,123 @@ async function buildToc() {
 }
 
 /* ---------------- Search ---------------- */
+async function extractText(doc, onProgress) {
+  const out = new Array(doc.numPages);
+  for (let i = 0; i < doc.numPages; i++) {
+    const tc = await (await doc.getPage(i + 1)).getTextContent();
+    out[i] = itemsToLines(tc.items).map((l) => l.text).join("\n");
+    if (i % 20 === 0) onProgress?.(i / doc.numPages);
+  }
+  return out;
+}
+
 let indexing = null;
 async function ensureText() {
   if (S.pageText) return S.pageText;
   if (indexing) return indexing;
+  const doc = S.doc;
   indexing = (async () => {
     const key = "text:" + S.fp;
     let cached = null;
     try { cached = await db.get(key); } catch {}
-    if (cached && cached.v === CACHE_VERSION && cached.pages.length === S.doc.numPages) return (S.pageText = cached.pages);
-    const out = new Array(S.doc.numPages);
-    for (let i = 0; i < S.doc.numPages; i++) {
-      const tc = await (await S.doc.getPage(i + 1)).getTextContent();
-      out[i] = itemsToLines(tc.items).map((l) => l.text).join("\n");
-      if (i % 20 === 0) $("#search-status").textContent = `Preparing search (first time only)… ${Math.round((i / S.doc.numPages) * 100)}%`;
-    }
-    try { await db.set(key, { v: CACHE_VERSION, pages: out }); } catch {}
-    S.pageText = out;
+    if (cached && cached.v === CACHE_VERSION && cached.pages.length === doc.numPages) return (S.pageText = cached.pages);
+    const out = await extractText(doc, (f) => { $("#search-status").textContent = `Preparing search (first time only)… ${Math.round(f * 100)}%`; });
+    try { await db.set(key, { v: CACHE_VERSION, pages: out, labels: S.labels }); } catch {}
+    if (S.doc === doc) S.pageText = out;
     return out;
   })();
   return indexing;
 }
 
+// Text + page labels of a book that isn't the open one (prepared once, then cached).
+async function bookText(meta) {
+  if (meta.id === S.bookId) return { pages: await ensureText(), labels: S.labels };
+  if (meta.fp) {
+    try {
+      const c = await db.get("text:" + meta.fp);
+      if (c && c.v === CACHE_VERSION && c.labels) return c;
+    } catch {}
+  }
+  const blob = await db.get("book:" + meta.id);
+  if (!blob) return null;
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
+  try {
+    const fp = (doc.fingerprints && doc.fingerprints[0]) || meta.id;
+    const raw = (await doc.getPageLabels().catch(() => null)) || [];
+    const labels = Array.from({ length: doc.numPages }, (_, i) => raw[i] || String(i + 1));
+    const pages = await extractText(doc, (f) => { $("#search-status").textContent = `Preparing “${meta.title}” for search (first time only)… ${Math.round(f * 100)}%`; });
+    const entry = { v: CACHE_VERSION, pages, labels };
+    try { await db.set("text:" + fp, entry); } catch {}
+    await updateBook(meta.id, { fp, pages: doc.numPages });
+    return entry;
+  } finally {
+    doc.destroy();
+  }
+}
+
+async function updateAllBooksToggle() {
+  const many = (await library()).length > 1;
+  $("#search-all-wrap").hidden = !many;
+  if (!many) $("#search-all").checked = false;
+}
+
+function findHits(pages, needle, limit) {
+  const hits = [];
+  for (let i = 0; i < pages.length && hits.length < limit; i++) {
+    const t = pages[i];
+    const at = t.toLowerCase().indexOf(needle);
+    if (at < 0) continue;
+    const s = Math.max(0, at - 50), e = Math.min(t.length, at + needle.length + 70);
+    hits.push({ i, before: (s ? "…" : "") + t.slice(s, at).replace(/\n/g, " "), hit: t.slice(at, at + needle.length), after: t.slice(at + needle.length, e).replace(/\n/g, " ") + "…" });
+  }
+  return hits;
+}
+
 let searchTimer = 0;
+let searchRun = 0;
 async function runSearch(q) {
+  const run = ++searchRun;
   const status = $("#search-status");
   const ul = $("#search-results");
   ul.textContent = "";
   q = q.trim();
   if (q.length < 2) { status.textContent = q ? "Type at least 2 letters." : ""; return; }
-  const text = await ensureText();
-  if ($("#search-input").value.trim() !== q) return;
   const needle = q.toLowerCase();
-  const results = [];
-  for (let i = 0; i < text.length && results.length < 300; i++) {
-    const t = text[i];
-    const lower = t.toLowerCase();
-    let at = lower.indexOf(needle);
-    if (at < 0) continue;
-    const s = Math.max(0, at - 50), e = Math.min(t.length, at + needle.length + 70);
-    results.push({ i, before: (s ? "…" : "") + t.slice(s, at).replace(/\n/g, " "), hit: t.slice(at, at + needle.length), after: t.slice(at + needle.length, e).replace(/\n/g, " ") + "…" });
+  const all = $("#search-all").checked;
+  const books = all ? (await library()).sort((a, b) => (a.id === S.bookId ? -1 : b.id === S.bookId ? 1 : a.title.localeCompare(b.title))) : [{ id: S.bookId, title: S.title }];
+  const groups = [];
+  for (const meta of books) {
+    const t = await bookText(meta).catch((e) => { console.warn(e); return null; });
+    if (run !== searchRun) return;
+    if (!t) continue;
+    const hits = findHits(t.pages, needle, all ? 100 : 300);
+    if (hits.length) groups.push({ meta, labels: t.labels, hits });
   }
-  status.textContent = results.length ? `${results.length}${results.length === 300 ? "+" : ""} ${results.length === 1 ? "page mentions" : "pages mention"} “${q}”.` : `Nothing found for “${q}”.`;
+  const total = groups.reduce((n, g) => n + g.hits.length, 0);
+  const pl = (n) => (n === 1 ? "page mentions" : "pages mention");
+  status.textContent = !total ? `Nothing found for “${q}”${all ? " in any book" : ""}.`
+    : all ? `${total} ${pl(total)} “${q}” across ${groups.length} ${groups.length === 1 ? "book" : "books"}.`
+    : `${total}${total === 300 ? "+" : ""} ${pl(total)} “${q}”.`;
   const frag = document.createDocumentFragment();
-  for (const r of results) {
-    const snip = el("span", { className: "snip" }, r.before, el("mark", { textContent: r.hit }), r.after);
-    const name = el("span", { className: "name" }, snip);
-    const btn = el("button", {}, name, el("span", { className: "pg", textContent: "p. " + S.labels[r.i] }));
-    btn.addEventListener("click", () => { goTo(r.i); closeNavOnSmall(); });
-    frag.append(el("li", {}, btn));
+  for (const g of groups) {
+    if (all) frag.append(el("li", { className: "group", textContent: `${g.meta.title} (${g.hits.length})` }));
+    for (const r of g.hits) {
+      const snip = el("span", { className: "snip" }, r.before, el("mark", { textContent: r.hit }), r.after);
+      const btn = el("button", {}, el("span", { className: "name" }, snip), el("span", { className: "pg", textContent: "p. " + g.labels[r.i] }));
+      btn.addEventListener("click", async () => {
+        closeNavOnSmall();
+        if (g.meta.id === S.bookId) goTo(r.i);
+        else {
+          const keepQ = $("#search-input").value;
+          await openBook(g.meta.id, { start: r.i });
+          $("#search-all").checked = true;
+          $("#search-input").value = keepQ;
+          selectTab("search");
+          runSearch(keepQ);
+        }
+      });
+      frag.append(el("li", {}, btn));
+    }
   }
   ul.append(frag);
 }
@@ -634,18 +855,23 @@ function wireUi() {
   $("#ref-close").addEventListener("click", closeRef);
   $("#ref-open").addEventListener("click", () => { const t = refTarget; closeRef(); if (t != null) goTo(t); });
 
-  $("#replace-book").addEventListener("click", () => $("#file").click());
+  $("#open-library").addEventListener("click", showLibrary);
+  $("#add-book").addEventListener("click", () => $("#file").click());
+  $("#book-title").addEventListener("click", showLibrary);
+  $("#search-all").addEventListener("change", () => runSearch($("#search-input").value));
   setupResizer($("#nav-resizer"), "nav");
   setupResizer($("#ref-resizer"), "ref");
 
-  window.addEventListener("hashchange", () => {
+  window.addEventListener("hashchange", async () => {
+    const b = (location.hash.match(/b=([\w-]+)/) || [])[1];
+    if (b && b !== S.bookId && (await library()).some((x) => x.id === b)) { openBook(b); return; }
     const i = parseHash();
     if (i != null && i !== S.current) goTo(i);
   });
   let rt = 0;
   window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(relayoutIfWidthChanged, 150); });
   document.addEventListener("keydown", (e) => {
-    if (e.target.matches("input")) return;
+    if (e.target.matches("input") || $("#app").hidden) return;
     if (e.key === "Escape" && !$("#ref").hidden) closeRef();
     else if (e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft")) { e.preventDefault(); goBack(); }
     else if (e.key === "/") { e.preventDefault(); openNav("search"); $("#search-input").focus(); }
@@ -655,7 +881,7 @@ function wireUi() {
 function selectTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
   document.querySelectorAll(".tab-body").forEach((d) => (d.hidden = d.dataset.body !== name));
-  if (name === "search") ensureText().then(() => { if (!$("#search-input").value) $("#search-status").textContent = "Search is ready."; });
+  if (name === "search" && S.doc) ensureText().then(() => { if (!$("#search-input").value) $("#search-status").textContent = "Search is ready."; });
 }
 function openNav(tab) {
   if (tab) selectTab(tab);

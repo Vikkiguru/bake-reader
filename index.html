@@ -14,18 +14,21 @@
 </head>
 <body>
 
-<!-- Welcome: shown until a book has been opened on this device -->
+<!-- Library: the books saved in this browser -->
 <section id="welcome" class="welcome" hidden>
   <div class="welcome-card">
-    <img src="icon.svg" alt="" width="64" height="64">
-    <h1>Bake Reader</h1>
-    <p>Open your cookbook PDF to get a recipe list, search, and page references you can tap (like “p. 118”), which open beside the recipe so you never lose your place.</p>
+    <img src="icon.svg" alt="" width="56" height="56">
+    <h1 id="lib-heading">Bake Reader</h1>
+    <p id="lib-intro">Open your cookbook PDF to get a recipe list, search, and page references you can tap (like “p. 118”), which open beside the recipe so you never lose your place. You can keep several books here.</p>
+    <ul id="book-list" class="books"></ul>
     <label class="btn primary big">
-      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
-      Open book PDF
+      <input id="file" type="file" accept="application/pdf,.pdf" multiple hidden>
+      <span id="add-label">Open book PDF</span>
     </label>
-    <p class="fine">The book is stored only in this browser, on this device. It is never uploaded. You only need to pick it once per device.</p>
-    <p id="welcome-status" class="status" role="status"></p>
+    <p id="lib-status" class="status" role="status"></p>
+    <p class="fine">Books are stored only in this browser, on this device. They are never uploaded. Add each book once per device.</p>
+    <p id="lib-storage" class="fine"></p>
+    <button id="lib-close" class="link-btn" hidden>← Back to reading</button>
   </div>
 </section>
 
@@ -35,7 +38,7 @@
     <button id="nav-toggle" class="icon-btn" aria-label="Menu" title="Recipes, contents and search">
       <svg viewBox="0 0 24 24" width="22" height="22"><path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
-    <div class="title" id="book-title">Bake Reader</div>
+    <button class="title" id="book-title" title="Switch book">Bake Reader</button>
     <form id="goto" class="goto" autocomplete="off">
       <label for="goto-input" class="sr">Go to page</label>
       <input id="goto-input" inputmode="numeric" placeholder="Page" aria-label="Go to book page">
@@ -66,11 +69,16 @@
     </div>
     <div class="tab-body" data-body="search" hidden>
       <input id="search-input" type="search" placeholder="Search the whole book…" aria-label="Search the whole book">
+      <label id="search-all-wrap" class="check" hidden><input id="search-all" type="checkbox"> Search all my books</label>
       <p id="search-status" class="status"></p>
       <ul id="search-results" class="list"></ul>
     </div>
     <div class="nav-foot">
-      <button id="replace-book" class="link-btn">Open a different PDF</button>
+      <button id="open-library" class="link-btn">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 4h4v16H5zM10 4h4v16h-4zM15.5 5.2l3.8-1 3.7 15.4-3.8 1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        My books
+      </button>
+      <button id="add-book" class="link-btn">＋ Add a book</button>
     </div>
   </aside>
   <div id="scrim" class="scrim" hidden></div>

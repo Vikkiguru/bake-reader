@@ -81,7 +81,7 @@ button, input { font: inherit; color: inherit; }
   padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right));
   background: var(--surface); border-bottom: 1px solid var(--line); z-index: 5;
 }
-.bar .title { flex: 1; min-width: 0; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar .title { flex: 1; min-width: 0; text-align: left; border: 0; background: none; padding: 6px 4px; border-radius: 8px; cursor: pointer; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .goto input {
   width: 72px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); text-align: center;
 }
@@ -126,7 +126,26 @@ button, input { font: inherit; color: inherit; }
 .list .empty { color: var(--muted); padding: 12px 8px; }
 .toc li.l0 > button { font-weight: 700; margin-top: 4px; }
 .toc li.l1 > button { padding-left: 22px; font-size: 14px; }
-.nav-foot { border-top: 1px solid var(--line); padding: 6px 12px calc(6px + env(safe-area-inset-bottom)); }
+.nav-foot { display: flex; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding: 6px 12px calc(6px + env(safe-area-inset-bottom)); }
+.nav-foot .link-btn { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.bar .title:hover { background: var(--accent-soft); }
+.check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); margin: 8px 2px 0; cursor: pointer; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.list li.group { font-weight: 700; font-size: 13px; color: var(--accent); padding: 12px 8px 4px; position: sticky; top: 0; background: var(--surface); }
+
+/* Library */
+.welcome-card { max-width: 560px; }
+.books { list-style: none; margin: 0 0 20px; padding: 0; text-align: left; }
+.books li { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 10px; border: 1px solid var(--line); border-radius: 12px; margin-bottom: 8px; }
+.books li.current { border-color: var(--accent); background: var(--accent-soft); }
+.book-icon { flex: none; width: 38px; height: 48px; border-radius: 4px 8px 8px 4px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-weight: 800; font-size: 18px; box-shadow: inset 4px 0 0 rgba(0,0,0,0.18); }
+.book-open { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; border: 0; background: none; text-align: left; cursor: pointer; padding: 6px 0; }
+.book-title { font-weight: 700; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.book-meta { color: var(--muted); font-size: 13px; }
+.book-del { color: var(--muted); }
+.book-del:hover { color: #c0392b; }
+#lib-storage { margin-top: 6px; }
+#lib-close { margin-top: 12px; font-weight: 600; }
 
 /* Pages */
 .viewer { position: relative; overflow: auto; -webkit-overflow-scrolling: touch; padding: 26px 0 40px; outline: none; }
