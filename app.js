@@ -71,6 +71,7 @@ async function init() {
     if (files.length) addFiles(files);
   });
   $("#lib-close").addEventListener("click", () => { if (S.doc) showReader(); });
+  setupAppearance();
   await migrateSingleBook();
   const books = await library();
   const hashId = (location.hash.match(/b=([\w-]+)/) || [])[1];
@@ -974,4 +975,50 @@ function setupResizer(handle, kind) {
     saveSize(k, v);
     finishResize();
   });
+}
+
+/* ---------------- Appearance: light / dark / auto ---------------- */
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+const themePref = () => local.get("theme") || "system";
+const isDarkNow = () => themePref() === "dark" || (themePref() === "system" && darkQuery.matches);
+function applyTheme() {
+  const t = themePref();
+  const root = document.documentElement;
+  if (t === "system") delete root.dataset.theme; else root.dataset.theme = t;
+  const dark = isDarkNow();
+  root.classList.toggle("dark-pages", dark && !!local.get("darkPages"));
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#1c2029" : "#1f4e9c");
+  document.querySelectorAll("[data-theme-opt]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.themeOpt === t)));
+  const cb = $("#dark-pages");
+  cb.checked = !!local.get("darkPages");
+  cb.disabled = !dark;
+  $("#dark-pages-wrap").classList.toggle("off", !dark);
+  $("#dark-pages-hint").textContent = dark ? "Turns white pages dark for reading at night. Photos look inverted." : "Available while the dark theme is on.";
+}
+function setupAppearance() {
+  const pop = $("#appearance");
+  let opener = null;
+  const close = () => { pop.hidden = true; opener?.setAttribute("aria-expanded", "false"); };
+  document.querySelectorAll("[data-theme-btn]").forEach((btn) => {
+    btn.setAttribute("aria-haspopup", "dialog");
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!pop.hidden && opener === btn) return close();
+      opener = btn;
+      const r = btn.getBoundingClientRect();
+      pop.hidden = false;
+      const w = pop.offsetWidth;
+      pop.style.top = r.bottom + 6 + "px";
+      pop.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w)) + "px";
+      btn.setAttribute("aria-expanded", "true");
+      pop.querySelector('[aria-checked="true"]')?.focus();
+    });
+  });
+  pop.addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => { if (!pop.hidden) close(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !pop.hidden) { close(); opener?.focus(); } });
+  document.querySelectorAll("[data-theme-opt]").forEach((b) => b.addEventListener("click", () => { local.set("theme", b.dataset.themeOpt); applyTheme(); }));
+  $("#dark-pages").addEventListener("change", (e) => { local.set("darkPages", e.target.checked); applyTheme(); });
+  darkQuery.addEventListener?.("change", applyTheme);
+  applyTheme();
 }
