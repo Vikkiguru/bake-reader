@@ -1,6 +1,6 @@
 // Offline support: cache the app's own files only. Books, recipes and videos live in
 // IndexedDB, never here; the video API (/api/) is never cached.
-const CACHE = "bake-reader-v9";
+const CACHE = "bake-reader-v10";
 const FILES = ["./", "index.html", "style.css", "app.js", "parse.js", "store.js", "kitchen.js", "recipe-extract.js", "difficulty.js", "video-maker.js", "stopmotion.js", "scale.js", "home.js", "logo.jpg", "zip-import.js", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-512.png", "vendor/pdf.min.mjs", "vendor/pdf.worker.min.mjs"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

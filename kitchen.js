@@ -1279,7 +1279,11 @@ export async function importZip(file) {
       const pdf = await readEntry(file, e);
       const r = await C.addOne(pdf);
       if (r.added) added++; else if (r.note) notes.push(r.note);
-    } catch (err) { notes.push(err.message || String(err)); if (isQuotaError(err)) break; }
+    } catch (err) {
+      const m = err.message || String(err);
+      if (!notes.includes(m)) notes.push(m);
+      if (isQuotaError(err) || /storage|IndexedDB|transaction/i.test(m + (err.name || ""))) break;
+    }
   }
   C.loading(false);
   await C.renderLibrary();

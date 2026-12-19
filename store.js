@@ -8,6 +8,21 @@
 export const DB_VERSION = 2;
 
 let opening;
+// While an older copy of the app is open elsewhere (another tab, window or the home-screen app),
+// the browser holds this upgrade until that copy closes. Older versions don't close themselves,
+// so tell the person, keep waiting, and carry on by itself once it's closed.
+function blockedBanner(show) {
+  if (typeof document === "undefined") return;
+  let b = document.getElementById("db-blocked");
+  if (!show) { b?.remove(); return; }
+  if (b) return;
+  b = document.createElement("div");
+  b.id = "db-blocked";
+  b.setAttribute("role", "alert");
+  b.style.cssText = "position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;max-width:640px;margin:0 auto;padding:14px 16px;border-radius:14px;background:#7a3b14;color:#fff8ef;font:15px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.3)";
+  b.innerHTML = "<strong>One step to finish updating:</strong> an older copy of this app is still open in another tab, window or the home-screen app. Close it (fully close the home-screen app too). This page will then carry on by itself; nothing you added is lost.";
+  document.body.append(b);
+}
 function open() {
   return (opening ||= new Promise((res, rej) => {
     const r = indexedDB.open("bake-reader", DB_VERSION);
@@ -22,11 +37,14 @@ function open() {
       }
     };
     r.onsuccess = () => {
+      blockedBanner(false);
+      // A newer version opened elsewhere: step aside so it can upgrade, then reload into it.
       r.result.onversionchange = () => { r.result.close(); location.reload(); };
       res(r.result);
     };
-    r.onerror = () => rej(r.error);
-    r.onblocked = () => rej(new Error("Close other SV Royale tabs to finish updating, then reload."));
+    r.onerror = () => { blockedBanner(false); opening = null; rej(r.error); };
+    // Not an error: the request stays open and succeeds once the older copy closes.
+    r.onblocked = () => blockedBanner(true);
   }));
 }
 
