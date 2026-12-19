@@ -1,45 +1,20 @@
 import * as pdfjs from "./vendor/pdf.min.mjs";
 import { itemsToLines, findRefs, rangeBox, parseRecipeIndex } from "./parse.js";
+import { db, local, isQuotaError } from "./store.js";
+import { detectRecipesOnPage } from "./recipe-extract.js";
+import { sha256 } from "./zip-import.js";
+import * as H from "./home.js";
+import * as K from "./kitchen.js";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", import.meta.url).href;
 
-const CACHE_VERSION = 4; // bump when parsing logic changes
+const CACHE_VERSION = 4; // search text cache; bump when text extraction changes
+const RECIPES_VERSION = 5; // recipe list cache; bump when recipe discovery changes
 const $ = (s) => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => {
   const n = Object.assign(document.createElement(tag), props);
   for (const k of kids) n.append(k);
   return n;
-};
-
-/* ---------------- Storage (IndexedDB, this device only) ---------------- */
-const db = (() => {
-  let p;
-  const open = () =>
-    (p ||= new Promise((res, rej) => {
-      const r = indexedDB.open("bake-reader", 1);
-      r.onupgradeneeded = () => r.result.createObjectStore("kv");
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => rej(r.error);
-    }));
-  const tx = async (mode, fn) => {
-    const d = await open();
-    return new Promise((res, rej) => {
-      const t = d.transaction("kv", mode);
-      const req = fn(t.objectStore("kv"));
-      t.oncomplete = () => res(req && req.result);
-      t.onerror = () => rej(t.error);
-      t.onabort = () => rej(t.error);
-    });
-  };
-  return {
-    get: (k) => tx("readonly", (s) => s.get(k)),
-    set: (k, v) => tx("readwrite", (s) => s.put(v, k)),
-    del: (k) => tx("readwrite", (s) => s.delete(k)),
-  };
-})();
-const local = {
-  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
 
 /* ---------------- State ---------------- */
@@ -70,16 +45,35 @@ async function init() {
     e.target.value = "";
     if (files.length) addFiles(files);
   });
+  K.initKitchen({
+    S, goTo, getLines, closeNavOnSmall, invalidateFinder: () => H.invalidate(), library, updateBook, openBook, loading, addOne, renderLibrary, bookText,
+    setStatus: (m, e) => setStatus(m, e),
+    renderRecipeList: () => renderRecipeList($("#recipe-filter").value),
+  });
   $("#lib-close").addEventListener("click", () => { if (S.doc) showReader(); });
+  H.initHome({ view, library, showLibrary, allRecipeLists,
+    continueReading: async () => { if (S.doc) return showReader(); const id = local.get("currentBook"); if (id) await openBook(id).catch((e) => { console.error(e); H.showHome(); }); },
+    openRecipeInBook: async (r) => {
+      if (S.doc && S.bookId === r.bookId) {
+        showReader();
+        const entry = S.recipes.find((e) => e.key === r.key && e.main === r.main) || S.recipes.find((e) => e.key === r.key);
+        if (entry) { goTo(S.labelToIndex.get(entry.main), { highlightText: entry.name }); K.noteRecipeVisited(entry); closeNavOnSmall(); K.openRecipe(entry); }
+        return;
+      }
+      await openBook(r.bookId, { recipe: { key: r.key, main: r.main } }).catch((e) => { alert(e.message); });
+    } });
+  document.querySelectorAll("[data-go-finder]").forEach((b) => b.addEventListener("click", () => H.showFinder("")));
   setupAppearance();
   await migrateSingleBook();
   const books = await library();
+  setTimeout(() => K.scanCoverage(), 4000); // check pages of books added before this version
+  // A link to a book page (or a reload while reading) opens the book; otherwise start at Home.
   const hashId = (location.hash.match(/b=([\w-]+)/) || [])[1];
-  const wanted = books.find((b) => b.id === hashId) || books.find((b) => b.id === local.get("currentBook"));
+  const wanted = books.find((b) => b.id === hashId);
   if (wanted) {
     try { await openBook(wanted.id); return; } catch (e) { console.error(e); }
   }
-  showLibrary();
+  H.showHome();
 }
 
 /* ---------------- Library (all books on this device) ---------------- */
@@ -117,47 +111,68 @@ function setStatus(msg = "", isErr = false) {
   st.classList.toggle("err", isErr);
 }
 
+// Add one PDF to the library. Exact copies (same bytes) are added only once.
+async function addOne(file) {
+  const sha = await sha256(file);
+  let list = await library();
+  const same = list.find((b) => b.sha === sha);
+  if (same) return { dup: same.id, note: `“${file.name}” is already in your library as “${same.title}”.` };
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise;
+  let fp = (doc.fingerprints && doc.fingerprints[0]) || "";
+  const meta = await doc.getMetadata().catch(() => null);
+  const pages = doc.numPages;
+  await doc.destroy();
+  list = await library();
+  const fpTwin = fp && list.find((b) => b.fp === fp);
+  if (fpTwin && (!fpTwin.sha || fpTwin.size === file.size)) return { dup: fpTwin.id, note: `“${file.name}” is already in your library as “${fpTwin.title}”.` };
+  // Different files can share a PDF id; key this book by its content so recipes and videos never mix.
+  if (fpTwin || !fp) fp = "sha:" + sha.slice(0, 32);
+  const id = newId();
+  const metaTitle = (meta?.info?.Title || "").trim();
+  const fileTitle = file.name.replace(/\.pdf$/i, "").replace(/[_]+/g, " ").trim();
+  // PDF metadata titles are often leftovers ("Copy of …", "file.cdr"); use the file name then.
+  const junk = /^(untitled|microsoft word|document\d*|copy of\b)|\.(cdr|docx?|indd|pdf|pptx?|qxp|ai|psd|pub)$|_|^\d+$/i;
+  const title = metaTitle && metaTitle.length > 3 && !junk.test(metaTitle) ? metaTitle : fileTitle;
+  await db.set("book:" + id, file.slice(0, file.size, "application/pdf"));
+  list = await library();
+  list.push({ id, fp, sha, title, fileName: file.name, size: file.size, pages, added: Date.now(), opened: 0 });
+  await saveLibrary(list);
+  return { added: true, id };
+}
+
 async function addFiles(files) {
+  H.invalidate();
   showLibrary();
   try { await navigator.storage?.persist?.(); } catch {}
-  let lastAdded = null, added = 0;
+  let lastAdded = null, added = 0, failed = false;
   const notes = [];
   for (const file of files) {
-    if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) { notes.push(`“${file.name}” isn't a PDF.`); continue; }
+    if (/\.zip$/i.test(file.name) || /zip/.test(file.type)) { await K.importZip(file); continue; }
+    if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) { notes.push(`“${file.name}” isn't a PDF or a ZIP of PDFs.`); failed = true; continue; }
     loading(true, `Adding “${file.name}”…`);
     try {
-      const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise;
-      const fp = (doc.fingerprints && doc.fingerprints[0]) || "";
-      const meta = await doc.getMetadata().catch(() => null);
-      const pages = doc.numPages;
-      await doc.destroy();
-      const list = await library();
-      const dup = fp && list.find((b) => b.fp === fp);
-      if (dup) { notes.push(`“${dup.title}” is already in your library.`); lastAdded = dup.id; continue; }
-      const id = newId();
-      const title = (meta?.info?.Title || "").trim() || file.name.replace(/\.pdf$/i, "");
-      await db.set("book:" + id, file.slice(0, file.size, "application/pdf"));
-      list.push({ id, fp, title, fileName: file.name, size: file.size, pages, added: Date.now(), opened: 0 });
-      await saveLibrary(list);
-      lastAdded = id; added++;
+      const r = await addOne(file);
+      if (r.added) { lastAdded = r.id; added++; } else { notes.push(r.note); lastAdded = r.dup; }
     } catch (e) {
       console.error(e);
-      const full = e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || ""));
-      notes.push(full ? `Not enough storage on this device for “${file.name}”. Remove a book and try again.` : `Couldn't open “${file.name}”: ${e.message || e}`);
+      failed = true;
+      notes.push(isQuotaError(e) ? `Not enough storage on this device for “${file.name}”. Remove a book and try again.` : `Couldn't open “${file.name}”: ${e.message || e}`);
     }
   }
   loading(false);
   await renderLibrary();
-  setStatus(notes.join(" "), notes.length && !added);
-  if (files.length === 1 && lastAdded && !notes.some((n) => /isn't|Couldn't|storage/.test(n))) await openBook(lastAdded);
+  if (notes.length) setStatus(notes.join(" "), failed && !added);
+  if (files.length === 1 && lastAdded && !failed) await openBook(lastAdded);
+  K.scanCoverage();
 }
 
 async function removeBook(id) {
   const list = await library();
   const b = list.find((x) => x.id === id);
   if (!b) return;
-  if (!confirm(`Remove “${b.title}” from this device?\n\nYour PDF file itself isn't touched. You can add it again any time.`)) return;
+  if (!confirm(`Remove “${b.title}” from this device?\n\nYour PDF file itself isn't touched. Checked recipes and videos for this book are kept (delete videos in Settings), and come back if you add the same PDF again.`)) return;
   if (S.bookId === id) closeBook();
+  H.invalidate();
   await db.del("book:" + id).catch(() => {});
   if (b.fp) {
     await db.del("recipes:" + b.fp).catch(() => {});
@@ -195,12 +210,14 @@ async function renderLibrary() {
   const ul = $("#book-list");
   ul.textContent = "";
   $("#lib-intro").hidden = list.length > 0;
-  $("#lib-heading").textContent = list.length ? "Your books" : "Bake Reader";
+  $("#lib-heading").textContent = "My books";
   $("#add-label").textContent = list.length ? "Add another book" : "Open book PDF";
   for (const b of list) {
     const open = el("button", { className: "book-open" },
       el("span", { className: "book-title", textContent: b.title }),
-      el("span", { className: "book-meta", textContent: [b.pages ? b.pages + " pages" : "", fmtSize(b.size || 0), S.bookId === b.id ? "reading now" : fmtWhen(b.opened)].filter(Boolean).join(" · ") }));
+      el("span", { className: "book-meta", textContent: [b.pages ? b.pages + " pages" : "", fmtSize(b.size || 0), S.bookId === b.id ? "reading now" : fmtWhen(b.opened)].filter(Boolean).join(" · ") }),
+      b.fileName && b.fileName.replace(/\.pdf$/i, "") !== b.title ? el("span", { className: "book-meta file", textContent: b.fileName }) : "",
+      el("span", { className: "book-meta cov" + (b.coverage && b.coverage.none.length ? " warn" : ""), textContent: K.coverageText(b.coverage) }));
     open.addEventListener("click", () => (S.bookId === b.id ? showReader() : openBook(b.id)));
     const del = el("button", { className: "icon-btn book-del", title: "Remove from this device" });
     del.setAttribute("aria-label", `Remove ${b.title} from this device`);
@@ -218,19 +235,25 @@ async function renderLibrary() {
   } catch {}
 }
 
+// One screen at a time: home, finder (recipe search), library or reader.
+function view(name) {
+  for (const [id, n] of [["home", "home"], ["finder", "finder"], ["welcome", "library"], ["app", "reader"]]) $("#" + id).hidden = n !== name;
+  if (name === "reader" && S.title) document.title = S.title + " · SV Royale";
+  if (name === "library") document.title = "My books · SV Royale";
+  // Home and search have no book in the address, so a reload comes back to them.
+  if ((name === "home" || name === "finder") && location.hash) history.replaceState(null, "", location.pathname + location.search);
+}
 async function showLibrary() {
-  $("#app").hidden = true;
-  $("#welcome").hidden = false;
+  view("library");
   setStatus("");
   await renderLibrary();
 }
 function showReader() {
-  $("#welcome").hidden = true;
-  $("#app").hidden = false;
+  view("reader");
   relayoutIfWidthChanged();
 }
 
-async function openBook(id, { start = null, highlightText = null } = {}) {
+async function openBook(id, { start = null, highlightText = null, recipe = null } = {}) {
   const meta = (await library()).find((b) => b.id === id);
   if (!meta) throw new Error("Book not found");
   loading(true, `Opening “${meta.title}”…`);
@@ -239,9 +262,9 @@ async function openBook(id, { start = null, highlightText = null } = {}) {
     if (!blob) throw new Error("This book's file is missing on this device. Remove it and add it again.");
     const doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
     closeBook();
-    Object.assign(S, { doc, bookId: id, sizes: new Map(), lines: new Map(), pageText: null, _outline: null, backStack: [], recipes: [], current: 0 });
+    Object.assign(S, { doc, bookId: id, sizes: new Map(), lines: new Map(), pageText: null, backStack: [], recipes: [], current: 0 });
     indexing = null;
-    S.fp = (doc.fingerprints && doc.fingerprints[0]) || id;
+    S.fp = meta.fp || (doc.fingerprints && doc.fingerprints[0]) || id;
     const labels = (await doc.getPageLabels().catch(() => null)) || [];
     S.labels = Array.from({ length: doc.numPages }, (_, i) => labels[i] || String(i + 1));
     S.labelToIndex = new Map();
@@ -257,8 +280,9 @@ async function openBook(id, { start = null, highlightText = null } = {}) {
       if (t) meta.title = t;
     }
     S.title = meta.title;
+    K.hidePill();
     $("#book-title").textContent = meta.title;
-    document.title = meta.title + " · Bake Reader";
+    document.title = meta.title + " · SV Royale";
     await updateBook(id, { opened: Date.now(), fp: S.fp, pages: doc.numPages, title: meta.title });
     local.set("currentBook", id);
 
@@ -272,11 +296,12 @@ async function openBook(id, { start = null, highlightText = null } = {}) {
     selectTab("recipes");
 
     S.zoom = local.get("zoom") || 1;
-    $("#welcome").hidden = true;
-    $("#app").hidden = false;
+    view("reader");
     buildViewer();
     wireUi();
     await buildRecipes();
+    await K.loadBookState();
+    renderRecipeList("");
     await buildToc();
     await updateAllBooksToggle();
 
@@ -285,6 +310,20 @@ async function openBook(id, { start = null, highlightText = null } = {}) {
     const first = start ?? fromHash ?? (last != null && last < doc.numPages ? last : firstContentPage());
     goTo(first, { record: false, instant: true, highlightText });
     if (window.innerWidth >= 1100) $("#app").classList.add("nav-pinned"), $("#nav").classList.add("open");
+    if (recipe) {
+      // Came from the recipe search: show its page and open its card.
+      const entry = S.recipes.find((e) => e.key === recipe.key && e.main === recipe.main) || S.recipes.find((e) => e.key === recipe.key);
+      if (entry) {
+        goTo(S.labelToIndex.get(entry.main), { record: false, instant: true, highlightText: entry.name });
+        K.noteRecipeVisited(entry);
+        closeNavOnSmall();
+        K.openRecipe(entry);
+      }
+    } else if (S.recipes.length) {
+      // Start with the recipe menu so people can search for a recipe first.
+      openNav("recipes");
+      if (matchMedia("(hover: hover) and (pointer: fine)").matches) setTimeout(() => $("#recipe-filter").focus({ preventScroll: true }), 50);
+    }
   } finally {
     loading(false);
   }
@@ -592,36 +631,108 @@ function relayoutIfWidthChanged() {
 
 /* ---------------- Recipes ---------------- */
 async function buildRecipes() {
-  const key = "recipes:" + S.fp;
-  let cached = null;
-  try { cached = await db.get(key); } catch {}
-  if (cached && cached.v === CACHE_VERSION) S.recipes = cached.list;
-  else {
-    S.recipes = [];
-    const range = await findIndexPages();
-    if (range) {
-      loading(true, "Reading the recipe index…");
-      const pages = [];
-      for (let i = range[0]; i < range[1]; i++) pages.push(itemsToLines((await (await S.doc.getPage(i + 1)).getTextContent()).items));
-      S.recipes = parseRecipeIndex(pages).filter((r) => r.pages.some((p) => S.labelToIndex.has(p)));
-    }
-    try { await db.set(key, { v: CACHE_VERSION, list: S.recipes }); } catch {}
-  }
-  const appendixStart = await findAppendixLabel();
-  S.recipes.forEach((r) => {
-    r.main = r.pages.find((p) => !(appendixStart && +p >= appendixStart)) || r.pages[0];
-    r.extra = r.pages.filter((p) => p !== r.main);
-    r.key = norm(r.name);
-  });
-  if (!S.recipes.length) {
-    $('[data-tab="recipes"]').hidden = true;
-    selectTab("contents");
-  }
-  renderRecipeList("");
+  S.recipes = await recipeList(S.doc, S.labels, S.fp, (f, what) => loading(true, what === "index" ? "Reading the recipe index…" : `Finding recipes in this book (first time only)… ${Math.round(f * 100)}%`));
 }
 
-async function outlineFlat() {
-  if (S._outline) return S._outline;
+// The recipe list of any book (open or not): from its recipe index, else found page by page.
+// Cached per book; hand-added recipes are included.
+async function recipeList(doc, labels, fp, progress = () => {}) {
+  const key = "recipes:" + fp;
+  const labelToIndex = new Map();
+  labels.forEach((l, i) => { if (!labelToIndex.has(l)) labelToIndex.set(l, i); });
+  let cached = null, list;
+  try { cached = await db.get(key); } catch {}
+  if (cached && cached.v === RECIPES_VERSION) list = cached.list;
+  else {
+    list = [];
+    const range = await findIndexPages(doc);
+    if (range) {
+      progress(0, "index");
+      const pages = [];
+      for (let i = range[0]; i < range[1]; i++) pages.push(itemsToLines((await (await doc.getPage(i + 1)).getTextContent()).items));
+      list = parseRecipeIndex(pages).filter((r) => r.pages.some((p) => labelToIndex.has(p)));
+    }
+    if (!list.length) list = await detectRecipes(doc, labels, fp, progress);
+  }
+  // Main page: the first one outside the large-quantity appendix. Saved with the list so
+  // the all-books search doesn't have to open every PDF again.
+  const appendixStart = await findAppendixLabel(doc, labels);
+  const mains = list.map((r) => r.pages.find((p) => !(appendixStart && +p >= appendixStart)) || r.pages[0]);
+  if (!cached || cached.v !== RECIPES_VERSION || !cached.mains) { try { await db.set(key, { v: RECIPES_VERSION, list, mains }); } catch {} }
+  // Recipes the family added by hand (e.g. from scanned pages).
+  let custom = [];
+  try { custom = (await db.get("custom:" + fp)) || []; } catch {}
+  return list.concat(custom).map((r, i) => {
+    const main = mains[i] || r.pages[0];
+    return Object.assign(r, { main, extra: r.pages.filter((p) => p !== main), key: norm(r.name) });
+  });
+}
+
+// Books without a recipe index: find recipe titles page by page (once; the result is cached).
+// The search text is saved from the same pass.
+async function detectRecipes(doc, labels, fp, progress) {
+  const out = [], text = new Array(doc.numPages);
+  const seen = new Set();
+  for (let i = 0; i < doc.numPages; i++) {
+    if (i % 10 === 0) progress(i / doc.numPages, "pages");
+    const page = await doc.getPage(i + 1);
+    const [, , w, h] = page.view;
+    const lines = itemsToLines((await page.getTextContent()).items);
+    text[i] = lines.map((l) => l.text).join("\n");
+    for (const r of detectRecipesOnPage(lines, { w, h })) {
+      const k = norm(r.title);
+      if (!k || seen.has(k + "|" + (i - 1))) { seen.add(k + "|" + i); continue; }
+      seen.add(k + "|" + i);
+      out.push({ name: r.title, pages: [labels[i]], detected: true });
+    }
+  }
+  try { await db.set("text:" + fp, { v: CACHE_VERSION, pages: text, labels }); } catch {}
+  return out;
+}
+
+// Recipe lists for every book on this device, building any that are missing (slow the first time).
+let allListsJob = null;
+async function allRecipeLists(onProgress = () => {}) {
+  if (allListsJob) return allListsJob;
+  allListsJob = (async () => {
+    const out = [];
+    const books = await library();
+    for (const [n, b] of books.entries()) {
+      try {
+        let list;
+        if (S.doc && S.bookId === b.id) list = S.recipes;
+        else {
+          const cached = b.fp ? await db.get("recipes:" + b.fp).catch(() => null) : null;
+          if (cached && cached.v === RECIPES_VERSION && cached.mains) {
+            const custom = (await db.get("custom:" + b.fp).catch(() => null)) || [];
+            list = cached.list.concat(custom).map((r, i) => ({ ...r, main: cached.mains[i] || r.pages[0], key: norm(r.name) }));
+          } else {
+            onProgress({ book: b, n, total: books.length, f: 0 });
+            const blob = await db.get("book:" + b.id);
+            if (!blob) continue;
+            const doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
+            try {
+              const pl = (await doc.getPageLabels().catch(() => null)) || [];
+              const labels = Array.from({ length: doc.numPages }, (_, i) => pl[i] || String(i + 1));
+              const fp = b.fp || doc.fingerprints?.[0] || b.id;
+              list = await recipeList(doc, labels, fp, (f) => onProgress({ book: b, n, total: books.length, f }));
+              if (!b.fp) await updateBook(b.id, { fp });
+              b.fp = fp;
+            } finally { doc.destroy(); }
+          }
+        }
+        for (const r of list) out.push({ ...r, bookId: b.id, bookTitle: b.title, fp: b.fp });
+      } catch (e) { console.warn("Couldn't list recipes of", b.title, e); }
+    }
+    onProgress(null);
+    return out;
+  })();
+  try { return await allListsJob; } finally { allListsJob = null; }
+}
+
+const outlines = new WeakMap();
+async function outlineFlat(doc = S.doc) {
+  if (outlines.has(doc)) return outlines.get(doc);
   const out = [];
   const walk = (items, depth) => {
     for (const it of items || []) {
@@ -629,47 +740,53 @@ async function outlineFlat() {
       if (depth < 1) walk(it.items, depth + 1);
     }
   };
-  walk(await S.doc.getOutline().catch(() => []), 0);
-  return (S._outline = out);
+  walk(await doc.getOutline().catch(() => []), 0);
+  outlines.set(doc, out);
+  return out;
 }
-async function destIndex(dest) {
+async function destIndex(dest, doc = S.doc) {
   try {
-    const d = typeof dest === "string" ? await S.doc.getDestination(dest) : dest;
+    const d = typeof dest === "string" ? await doc.getDestination(dest) : dest;
     if (!d) return null;
-    return typeof d[0] === "number" ? d[0] : await S.doc.getPageIndex(d[0]);
+    return typeof d[0] === "number" ? d[0] : await doc.getPageIndex(d[0]);
   } catch { return null; }
 }
-async function findIndexPages() {
-  const ol = await outlineFlat();
+async function findIndexPages(doc = S.doc) {
+  const ol = await outlineFlat(doc);
   const k = ol.findIndex((o) => /^recipe index$/i.test(o.title));
   if (k < 0) return null;
-  const a = await destIndex(ol[k].dest);
+  const a = await destIndex(ol[k].dest, doc);
   let b = null;
-  for (let j = k + 1; j < ol.length && b == null; j++) if (ol[j].depth === ol[k].depth) b = await destIndex(ol[j].dest);
+  for (let j = k + 1; j < ol.length && b == null; j++) if (ol[j].depth === ol[k].depth) b = await destIndex(ol[j].dest, doc);
   if (a == null) return null;
-  return [a, b && b > a ? b : Math.min(a + 12, S.doc.numPages)];
+  return [a, b && b > a ? b : Math.min(a + 12, doc.numPages)];
 }
-async function findAppendixLabel() {
-  const ol = await outlineFlat();
+async function findAppendixLabel(doc = S.doc, labels = S.labels) {
+  const ol = await outlineFlat(doc);
   const ap = ol.find((o) => /^appendix\b/i.test(o.title) && /large.quantity/i.test(o.title));
   if (!ap) return null;
-  const i = await destIndex(ap.dest);
-  return i != null ? +S.labels[i] || null : null;
+  const i = await destIndex(ap.dest, doc);
+  return i != null ? +labels[i] || null : null;
 }
 
 function renderRecipeList(q) {
   const ul = $("#recipe-list");
   ul.textContent = "";
   const words = norm(q).split(" ").filter(Boolean);
-  const list = words.length ? S.recipes.filter((r) => words.every((w) => r.key.includes(w))) : S.recipes;
+  const found = words.length ? S.recipes.filter((r) => words.every((w) => r.key.includes(w))) : S.recipes;
+  const list = K.filterRecipes(found);
   const frag = document.createDocumentFragment();
-  for (const r of list.slice(0, 1000)) {
+  for (const r of list.slice(0, 1500)) {
     const btn = el("button", {}, el("span", { className: "name", textContent: r.name }), el("span", { className: "pg", textContent: "p. " + r.main }));
-    btn.addEventListener("click", () => { goTo(S.labelToIndex.get(r.main), { highlightText: r.name }); closeNavOnSmall(); });
+    // Opens the recipe card (with its video next), with the book page behind it.
+    btn.addEventListener("click", () => { goTo(S.labelToIndex.get(r.main), { highlightText: r.name }); K.noteRecipeVisited(r); closeNavOnSmall(); K.openRecipe(r); });
     const li = el("li", {}, btn);
+    K.decorateRow(li, r);
+    if (r.custom) li.querySelector(".name").append(" ", el("span", { className: "chip", textContent: "added", title: "Added by hand" }));
     frag.append(li);
   }
-  if (!list.length) frag.append(el("li", { className: "empty", textContent: "No recipe matches that." }));
+  if (!list.length) frag.append(el("li", { className: "empty", textContent: S.recipes.length ? "No recipe matches that." : "No recipes were found automatically (scanned books have no readable text). Go to a recipe's page and use “＋ Recipe from the page you're on”." }));
+  $("#recipe-count").textContent = S.recipes.length ? `${list.length} of ${S.recipes.length} recipes` : "";
   ul.append(frag);
 }
 
@@ -677,7 +794,7 @@ function renderRecipeList(q) {
 async function buildToc() {
   const ul = $("#toc");
   ul.textContent = "";
-  const ol = await outlineFlat();
+  const ol = await outlineFlat(S.doc);
   if (!ol.length) {
     ul.append(el("li", { className: "empty", textContent: "This PDF has no table of contents." }));
     return;
@@ -722,7 +839,7 @@ async function ensureText() {
 }
 
 // Text + page labels of a book that isn't the open one (prepared once, then cached).
-async function bookText(meta) {
+async function bookText(meta, onProgress) {
   if (meta.id === S.bookId) return { pages: await ensureText(), labels: S.labels };
   if (meta.fp) {
     try {
@@ -734,10 +851,10 @@ async function bookText(meta) {
   if (!blob) return null;
   const doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
   try {
-    const fp = (doc.fingerprints && doc.fingerprints[0]) || meta.id;
+    const fp = meta.fp || (doc.fingerprints && doc.fingerprints[0]) || meta.id;
     const raw = (await doc.getPageLabels().catch(() => null)) || [];
     const labels = Array.from({ length: doc.numPages }, (_, i) => raw[i] || String(i + 1));
-    const pages = await extractText(doc, (f) => { $("#search-status").textContent = `Preparing “${meta.title}” for search (first time only)… ${Math.round(f * 100)}%`; });
+    const pages = await extractText(doc, onProgress || ((f) => { $("#search-status").textContent = `Preparing “${meta.title}” for search (first time only)… ${Math.round(f * 100)}%`; }));
     const entry = { v: CACHE_VERSION, pages, labels };
     try { await db.set("text:" + fp, entry); } catch {}
     await updateBook(meta.id, { fp, pages: doc.numPages });
@@ -872,7 +989,7 @@ function wireUi() {
   let rt = 0;
   window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(relayoutIfWidthChanged, 150); });
   document.addEventListener("keydown", (e) => {
-    if (e.target.matches("input") || $("#app").hidden) return;
+    if (e.target.closest("input, textarea, select, [contenteditable]") || $("#app").hidden || document.querySelector("dialog[open]")) return;
     if (e.key === "Escape" && !$("#ref").hidden) closeRef();
     else if (e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft")) { e.preventDefault(); goBack(); }
     else if (e.key === "/") { e.preventDefault(); openNav("search"); $("#search-input").focus(); }
@@ -987,7 +1104,7 @@ function applyTheme() {
   if (t === "system") delete root.dataset.theme; else root.dataset.theme = t;
   const dark = isDarkNow();
   root.classList.toggle("dark-pages", dark && !!local.get("darkPages"));
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#1c2029" : "#1f4e9c");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#211f18" : "#f6f1e6");
   document.querySelectorAll("[data-theme-opt]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.themeOpt === t)));
   const cb = $("#dark-pages");
   cb.checked = !!local.get("darkPages");

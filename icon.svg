@@ -1,7 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#1f4e9c"/>
-  <path d="M136 150c40-18 84-18 120 8v226c-36-24-80-26-120-8z" fill="#fff"/>
-  <path d="M376 150c-40-18-84-18-120 8v226c36-24 80-26 120-8z" fill="#dfe8f8"/>
-  <path d="M196 300c0-40 28-64 60-64s60 24 60 64c0 10-8 16-16 16H212c-8 0-16-6-16-16z" fill="#f2b33d"/>
-  <path d="M226 262l10 30M256 252v40M286 262l-10 30" stroke="#b97a12" stroke-width="10" stroke-linecap="round"/>
+  <rect width="512" height="512" rx="112" fill="#f3cb93"/>
+  <text x="256" y="292" text-anchor="middle" font-family="Optima, Candara, 'Gill Sans', 'Trebuchet MS', sans-serif" font-size="210" letter-spacing="6" fill="#6e4426">SV</text>
+  <text x="256" y="372" text-anchor="middle" font-family="Optima, Candara, 'Gill Sans', 'Trebuchet MS', sans-serif" font-size="62" letter-spacing="14" fill="#6e4426">ROYALE</text>
 </svg>

@@ -1,0 +1,13 @@
+{
+  "name": "bake-reader",
+  "private": true,
+  "type": "module",
+  "description": "Bake Reader: a private cookbook reader with checked recipe cards and recipe videos. No dependencies.",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "SERVE_APP=1 node server/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check app.js && node --check kitchen.js && node --check video-maker.js && node --check stopmotion.js && node --check scale.js && node --check home.js && node --check recipe-extract.js && node --check difficulty.js && node --check zip-import.js && node --check store.js && node --check parse.js && node --check server/index.mjs && node --check server/app.mjs && node --check server/jobs.mjs"
+  }
+}

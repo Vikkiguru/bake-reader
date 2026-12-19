@@ -1,3 +1,9 @@
 .claude/
 .DS_Store
 *.pdf
+*.zip
+.env
+.env.*
+!.env.example
+server/data/
+node_modules/
